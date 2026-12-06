@@ -11,7 +11,7 @@ the same shape the Worker already serves for the US.
 ICON-EU GRIB2 uses CCSDS packing, which eccodes decodes (the TS renderer can't).
 Env: R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET; DRY_RUN=1.
 """
-import bz2, io, json, math, os, re, sys, urllib.request
+import io, json, math, os, re, sys, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -19,7 +19,9 @@ import eccodes
 import numpy as np
 from PIL import Image
 
-BASE = "https://opendata.dwd.de/weather/nwp/icon-eu/grib"
+# DWD moved its open data on 2026-12-03: one folder per variable and run,
+# plain (not bz2) GRIB2 per step. The old icon-eu/grib tree is gone.
+BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
 BOX = dict(west=-11.5, east=2.5, south=49.5, north=61.0)   # Ireland + Great Britain
 ZOOM_MIN, ZOOM_MAX = 3, 6
 HOURS = list(range(1, 25))
@@ -44,17 +46,22 @@ def fetch(url):
         return r.read()
 
 
+def run_dir(t):
+    return t.strftime("%Y-%m-%dT%H") + "%3A00"
+
+
 def latest_run():
     """Newest run (YYYYMMDDHH, dir) whose +24 h TOT_PREC exists."""
     now = datetime.now(timezone.utc)
+    listing = fetch(f"{BASE}/TOT_PREC/r/").decode()
     for back in range(0, 24, 3):
         t = now - timedelta(hours=back)
         t = t.replace(hour=t.hour - t.hour % 3, minute=0, second=0, microsecond=0)
-        run = t.strftime("%Y%m%d%H")
-        hh = t.strftime("%H")
-        listing = fetch(f"{BASE}/{hh}/tot_prec/").decode()
-        if f"_{run}_024_TOT_PREC" in listing:
-            return run, hh
+        if run_dir(t) not in listing:
+            continue
+        steps = fetch(f"{BASE}/TOT_PREC/r/{run_dir(t)}/s/").decode()
+        if "PT024H00M.grib2" in steps:
+            return t.strftime("%Y%m%d%H"), run_dir(t)
     return None, None
 
 
@@ -79,8 +86,7 @@ class Field:
 
 
 def grib(run, hh, var, step):
-    name = f"icon-eu_europe_regular-lat-lon_single-level_{run}_{step:03d}_{var.upper()}.grib2.bz2"
-    return Field(bz2.decompress(fetch(f"{BASE}/{hh}/{var}/{name}")))
+    return Field(fetch(f"{BASE}/{var.upper()}/r/{hh}/s/PT{step:03d}H00M.grib2"))
 
 
 def colorize(values, ramp, transparent_below=None):
