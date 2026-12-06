@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 import eccodes
 import numpy as np
 from PIL import Image
+from scipy.spatial import cKDTree
 
 # DWD moved its open data on 2026-12-03: one folder per variable and run,
 # plain (not bz2) GRIB2 per step. The old icon-eu/grib tree is gone.
@@ -65,16 +66,43 @@ def latest_run():
     return None, None
 
 
+# The new files are on ICON's triangle mesh (GRIB grid 101), not a lat/lon
+# grid. Once per run, each cell of a regular 0.0625° grid over BOX (the
+# old grid's spacing) is matched to its nearest mesh cell; every field is
+# then read through that index, so sample() works as before.
+GRID_D = 0.0625
+_index = {}
+
+
+def mesh_index(hh):
+    if hh not in _index:
+        def coords(var):
+            g = eccodes.codes_new_from_message(fetch(f"{BASE}/{var}/r/{hh}/s/PT000H00M.grib2"))
+            v = eccodes.codes_get_values(g); eccodes.codes_release(g); return v
+        clat, clon = coords("CLAT"), coords("CLON")
+        clon = np.where(clon > 180, clon - 360, clon)
+        pad = 0.5
+        keep = np.nonzero((clat > BOX["south"] - pad) & (clat < BOX["north"] + pad)
+                          & (clon > BOX["west"] - pad) & (clon < BOX["east"] + pad))[0]
+        lats = np.arange(BOX["south"] - pad, BOX["north"] + pad + 1e-9, GRID_D)
+        lons = np.arange(BOX["west"] - pad, BOX["east"] + pad + 1e-9, GRID_D)
+        glat, glon = np.meshgrid(lats, lons, indexing="ij")
+        # Nearest on a local flat projection (fine at this scale).
+        k = cKDTree(np.c_[clat[keep], clon[keep] * np.cos(np.radians(clat[keep]))])
+        _, nn = k.query(np.c_[glat.ravel(), glon.ravel() * np.cos(np.radians(glat.ravel()))])
+        _index[hh] = (keep[nn].reshape(glat.shape), lats[0], lons[0])
+    return _index[hh]
+
+
 class Field:
-    def __init__(self, raw):
-        g = eccodes.codes_grib_new_from_file(io.BytesIO(raw)) if False else eccodes.codes_new_from_message(raw)
-        self.ni = eccodes.codes_get(g, "Ni"); self.nj = eccodes.codes_get(g, "Nj")
-        self.lat0 = eccodes.codes_get(g, "latitudeOfFirstGridPointInDegrees")
-        lon0 = eccodes.codes_get(g, "longitudeOfFirstGridPointInDegrees")
-        self.lon0 = lon0 - 360 if lon0 > 180 else lon0
-        self.d = eccodes.codes_get(g, "iDirectionIncrementInDegrees")
-        self.v = eccodes.codes_get_values(g).reshape(self.nj, self.ni)   # rows south → north
+    def __init__(self, raw, hh):
+        g = eccodes.codes_new_from_message(raw)
+        values = eccodes.codes_get_values(g)
         eccodes.codes_release(g)
+        idx, self.lat0, self.lon0 = mesh_index(hh)
+        self.d = GRID_D
+        self.v = values[idx]   # rows south → north
+        self.nj, self.ni = self.v.shape
 
     def sample(self, lat, lon):
         i = np.rint((lon - self.lon0) / self.d).astype(int)
@@ -86,7 +114,7 @@ class Field:
 
 
 def grib(run, hh, var, step):
-    return Field(fetch(f"{BASE}/{var.upper()}/r/{hh}/s/PT{step:03d}H00M.grib2"))
+    return Field(fetch(f"{BASE}/{var.upper()}/r/{hh}/s/PT{step:03d}H00M.grib2"), hh)
 
 
 def colorize(values, ramp, transparent_below=None):

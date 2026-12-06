@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install eccodes eccodeslib numpy pillow boto3
+      - run: pip install eccodes eccodeslib numpy scipy pillow boto3
       - run: python icon_eu.py
         env:
           FORCE: ${{ inputs.force }}
